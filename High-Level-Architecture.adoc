@@ -1,0 +1,546 @@
+= Audio Source Separation API Platform - High-Level Architecture
+:doctype: book
+:toc: macro
+:toclevels: 3
+:icons: font
+:sectnums:
+
+toc::[]
+
+== 1. Purpose and Scope
+
+This document describes the high-level architecture for an audio source separation API
+platform, functionally similar to mvsep.com but exposed purely as a backend API
+(no user-facing web UI).
+
+The platform:
+
+* Accepts single-file and multi-file (batch) jobs.
+* Supports MP3 and WAV as input and output formats.
+* Allows clients to choose a separation algorithm/model per job.
+* Uses GPU-accelerated workers to perform the actual separation.
+* Is model-pluggable: new models can be added without changing the overall architecture.
+* Exposes a stable HTTP/JSON API that can be used by web apps, mobile apps, or other backends.
+
+The intended audience is backend and platform engineers who will implement the services
+and the supporting infrastructure.
+
+== 2. System Overview
+
+=== 2.1 Goals
+
+* Decouple control plane (job management, metadata, APIs) from data plane (GPU workers).
+* Provide a simple, stable HTTP API for clients.
+* Support pluggable separation models with minimal operational friction.
+* Scale workers horizontally and independently from the API layer.
+* Make it easy to handle both single-file jobs and large batches of files.
+
+=== 2.2 Microservice List
+
+The system is composed of the following runtime services:
+
+* *API Gateway* – Public entrypoint, routing, TLS termination, auth, rate limiting.
+* *Auth & Rate-Limit Service* – Issues and validates API keys / tokens, enforces quotas.
+* *Job Orchestrator Service* – Owns jobs, batches, and their lifecycle.
+* *Model Registry Service* – Catalog of separation algorithms/models and their capabilities.
+* *Audio I/O Service* – Audio validation, decoding/encoding, resampling; MP3/WAV handling.
+* *Separation Worker Service* – GPU workers that perform separation using configured models.
+* *Notification Service* – Optional; dispatches webhooks when jobs/batches complete.
+* *Shared Infrastructure*:
+** Object Storage (e.g. S3-compatible)
+** Metadata Database (e.g. PostgreSQL)
+** Message Queue (e.g. SQS/RabbitMQ/Kafka)
+** Observability Stack (logs, metrics, traces)
+
+=== 2.3 High-Level Data Flow
+
+1. A client submits a job or batch via the public API (through the API Gateway).
+2. The API Gateway forwards the request to the Job Orchestrator.
+3. The Job Orchestrator:
+   * Validates the request (auth, model constraints).
+   * Persists job and/or batch records in the Metadata Database.
+   * Initiates file upload handling via the Audio I/O Service (direct upload, presigned URL, or remote fetch).
+   * Once inputs are available and preprocessed, enqueues a job message onto the Message Queue.
+4. One of the Separation Worker instances:
+   * Dequeues a job message.
+   * Loads model metadata from the Model Registry.
+   * Downloads preprocessed input audio from Object Storage.
+   * Runs the model on GPU to generate separated stems.
+   * Uploads raw stem audio (canonical WAV) to Object Storage.
+   * Invokes the Audio I/O Service to produce final outputs (MP3/WAV) as requested by the job.
+   * Updates job status to `COMPLETED` (or `FAILED`) in the Metadata Database.
+5. The client obtains results either by polling job/batch status endpoints or by receiving a webhook from the Notification Service.
+
+== 3. Services
+
+=== 3.1 API Gateway
+
+The API Gateway is the single public HTTP entrypoint.
+
+Responsibilities:
+
+* Terminate TLS.
+* Authenticate requests via API keys / OAuth2 / JWT (delegating token validation to the Auth Service).
+* Enforce per-user and per-key rate limits.
+* Route requests to internal services:
+** `/v1/models` → Model Registry Service (via Job Orchestrator or directly).
+** `/v1/jobs`, `/v1/batches` → Job Orchestrator Service.
+** `/v1/files/presign` → Audio I/O Service (or Job Orchestrator as façade).
+* Standardize error responses and logging.
+
+The gateway itself should be stateless and horizontally scalable.
+
+==== 3.1.1 External API Surface (Summary)
+
+* `GET /v1/models`
+* `GET /v1/models/{model_id}`
+* `POST /v1/jobs`
+* `GET /v1/jobs/{job_id}`
+* `POST /v1/batches`
+* `GET /v1/batches/{batch_id}`
+* `POST /v1/files/presign` (optional, for direct S3-style uploads)
+
+The detailed request/response schemas are derived from the data models in <<_appendix_b_service_level_data_models>>.
+
+=== 3.2 Auth & Rate-Limit Service
+
+Responsibilities:
+
+* Manage API keys and/or OAuth clients.
+* Validate tokens presented at the gateway.
+* Provide user- and key-level identifiers for downstream services to store on jobs/batches.
+* Maintain and expose rate-limit counters to the gateway.
+
+For a first implementation, this can be a simple API key registry in the Metadata Database,
+queried by the API Gateway via an internal API.
+
+=== 3.3 Job Orchestrator Service
+
+The Job Orchestrator is the control-plane brain for jobs and batches.
+
+Responsibilities:
+
+* Validate create-job and create-batch requests:
+** Ensure the referenced model exists and is enabled.
+** Enforce model constraints such as max duration or file size.
+** Validate requested output format and options.
+* Create and maintain `Job` and `Batch` records in the Metadata Database.
+* Initiate file upload or remote fetch flows via the Audio I/O Service.
+* Manage job lifecycle state transitions: `PENDING → QUEUED → RUNNING → COMPLETED/FAILED`.
+* Publish job messages to the Message Queue once inputs are ready.
+* Expose status endpoints to clients.
+
+The Job Orchestrator should not perform any CPU- or GPU-heavy audio processing itself.
+
+=== 3.4 Model Registry Service
+
+The Model Registry is a catalog of available separation algorithms.
+
+Responsibilities:
+
+* Maintain a list of `Model` records with capabilities and operational metadata.
+* Provide read APIs to the Job Orchestrator and Workers.
+* Provide write APIs for internal/admin tools to register, update, and deprecate models.
+* Optionally track per-model usage statistics (possibly via the observability stack).
+
+Model information includes the stems provided, supported formats, and the container image or runtime
+configuration required by Separation Workers.
+
+=== 3.5 Audio I/O Service
+
+The Audio I/O Service centralizes audio-format handling so that the rest of the system can work in terms
+of canonical WAV files and logical stems, rather than codecs and bitrates.
+
+Responsibilities:
+
+* Input handling:
+** Validate audio file magic bytes (not just extensions).
+** For MP3: decode to canonical WAV with a standard sample rate (e.g. 44.1 kHz) and bit depth.
+** For WAV: validate and resample to canonical format if needed.
+** Persist canonical WAV to Object Storage.
+* Output handling:
+** Given canonical WAV stems, encode to requested formats (MP3 or WAV) with configured parameters.
+** Persist encoded outputs in Object Storage and return references.
+* Provide an internal API for Job Orchestrator and Workers to invoke these operations.
+
+The Audio I/O Service may use tools like `ffmpeg` or library bindings at runtime. It should be horizontally
+scalable but typically CPU-bound rather than GPU-bound.
+
+=== 3.6 Separation Worker Service
+
+Separation Workers implement the data plane for separation using GPU resources.
+
+Responsibilities:
+
+* Poll the Message Queue for job messages.
+* For each job:
+** Retrieve job and model metadata (Job Orchestrator / Metadata DB / Model Registry).
+** Download preprocessed input audio from Object Storage.
+** Load or initialize the configured model implementation (e.g. via container image or runtime plugin).
+** Run separation on GPU, producing canonical WAV stems.
+** Upload stems to Object Storage.
+** Call Audio I/O Service to generate requested output formats.
+** Update job status to `COMPLETED` or `FAILED` in the Metadata Database.
+* Report metrics such as processing time, GPU utilization, and failure reasons.
+
+Workers are stateless and can be scaled up or down based on queue depth and performance metrics.
+
+=== 3.7 Notification Service
+
+The Notification Service is an optional component that decouples job completion from outbound
+notifications (webhooks, emails, etc.).
+
+Responsibilities:
+
+* Subscribe (logically) to job state changes (e.g. via database outbox table or event stream).
+* For jobs with a configured `callback_url`, send signed HTTP POST webhooks with job/batch summaries.
+* Handle retries and backoff for transient failures.
+
+For initial phases, webhook delivery retry rules and payload formats should be kept simple and versioned.
+
+=== 3.8 Shared Infrastructure
+
+==== 3.8.1 Object Storage
+
+Object Storage holds:
+
+* Original uploads (`uploads/`).
+* Preprocessed canonical WAVs (`preprocessed/`).
+* Model-generated stem WAVs (`stems/`).
+* Final encoded outputs (MP3/WAV) for client download (`outputs/`).
+
+Security considerations:
+
+* Use presigned URLs for client upload/download where appropriate.
+* Restrict internal service credentials with least privilege (e.g. per-bucket IAM policies).
+
+==== 3.8.2 Metadata Database
+
+A relational database (e.g. PostgreSQL) holds:
+
+* Models
+* Jobs
+* Batches
+* Files
+* Results
+* Users / API keys (if not offloaded to another identity system)
+
+The schema is detailed in <<_appendix_a_domain_data_model>> and <<_appendix_b_service_level_data_models>>.
+
+==== 3.8.3 Message Queue
+
+The Message Queue is the glue between Job Orchestrator and Separation Workers.
+
+* Jobs are published as lightweight messages containing at least `job_id` and possibly a `priority`.
+* Workers consume messages and perform idempotent processing (re-reading job state from the DB).
+* Visibility timeouts and dead-letter queues are configured to avoid stuck jobs.
+
+==== 3.8.4 Observability
+
+The observability stack provides:
+
+* Centralized structured logging.
+* Metrics (per service, per model, per job outcome).
+* Tracing (request-level traces from API Gateway through Job Orchestrator to Workers).
+
+This is critical for diagnosing GPU performance, model issues, and queue backlogs.
+
+== 4. Deployment and Scaling
+
+=== 4.1 Deployment Model
+
+The recommended deployment platform is Kubernetes (or equivalent), with:
+
+* Control plane services (`api-gateway`, `auth`, `job-orchestrator`, `model-registry`, `audio-io`, `notification`)
+  scheduled on standard CPU nodes.
+* `worker` deployments scheduled on GPU-enabled node pools.
+
+Each service is packaged as a container image and deployed as a `Deployment` with a `Service`.
+
+=== 4.2 Scaling Strategies
+
+* API Gateway and Job Orchestrator scale based on request rate and CPU utilization.
+* Audio I/O scales based on CPU utilization and queue depth of internal audio-processing requests.
+* Workers scale primarily based on job queue depth and GPU utilization metrics.
+* Object Storage and the Metadata Database scale through their own managed services or replication strategies.
+
+=== 4.3 Resilience and Failure Handling
+
+* Jobs must be idempotent: workers re-read the canonical job record from the database on each attempt.
+* If a worker crashes mid-job, the queue visibility timeout causes the message to be reissued.
+* The Job Orchestrator may expose APIs for manual retry or cancellation of jobs.
+* Critical state transitions should be implemented using transactional outbox patterns where appropriate
+  (e.g. for notifications).
+
+== 5. Security Considerations
+
+* All external traffic is over HTTPS.
+* API keys or OAuth tokens are mandatory for all public API endpoints.
+* Object Storage access is mediated via presigned URLs or minimal-scope IAM roles.
+* Jobs and their associated file references must be scoped by user or account to avoid data leakage.
+* Logs must avoid storing raw audio or sensitive payloads; use anonymized identifiers.
+
+== Appendix A. Domain Data Model
+[id="appendix_a_domain_data_model"]
+
+This section describes the core logical entities shared across services.
+
+=== A.1 Model
+
+Represents a separation algorithm or model variant.
+
+.Fields (logical)
+* `id` (string, primary key) – Stable identifier, e.g. `bs-roformer-sw`.
+* `name` (string) – Human-readable name.
+* `description` (text) – Description and usage notes.
+* `stems` (string array) – List of stem names produced by the model, e.g. `["vocals","bass","drums","other"]`.
+* `type` (enum) – High-level category, e.g. `VOCAL_INSTRUMENTAL`, `MULTI_STEM`, `KARAOKE`.
+* `default_output_format` (enum) – `MP3` or `WAV`.
+* `supported_input_formats` (string array) – E.g. `["audio/wav","audio/mpeg"]`.
+* `supported_output_formats` (string array) – E.g. `["audio/wav","audio/mpeg"]`.
+* `container_image` (string) – Container image reference for the model runtime (e.g. `registry/app/model-bs-roformer:1.2.3`).
+* `max_duration_seconds` (int, nullable) – Optional maximum duration for inputs.
+* `max_file_size_mb` (int, nullable) – Optional maximum file size.
+* `enabled` (boolean) – Whether the model can be used for new jobs.
+* `created_at` (timestamp)
+* `updated_at` (timestamp)
+
+=== A.2 Job
+
+Represents the processing of one logical audio input (single file).
+
+.Fields
+* `id` (UUID or bigint, primary key)
+* `user_id` (foreign key) – Owner user/account.
+* `model_id` (foreign key → Model)
+* `batch_id` (foreign key → Batch, nullable)
+* `status` (enum) – `PENDING`, `QUEUED`, `RUNNING`, `COMPLETED`, `FAILED`.
+* `input_files` (one-to-many → JobInputFile) – References to audio to be processed (usually one; may support multiple).
+* `output_format` (enum) – `MP3` or `WAV`.
+* `result_files` (one-to-many → JobResultFile) – References to separated stems.
+* `priority` (int) – Optional priority (higher is more important).
+* `callback_url` (string, nullable) – Optional webhook URL.
+* `error_code` (string, nullable)
+* `error_message` (text, nullable)
+* `created_at` (timestamp)
+* `updated_at` (timestamp)
+* `started_at` (timestamp, nullable)
+* `completed_at` (timestamp, nullable)
+
+=== A.3 Batch
+
+Represents a logical grouping of multiple jobs submitted together.
+
+.Fields
+* `id` (UUID or bigint, primary key)
+* `user_id` (foreign key)
+* `model_id` (foreign key → Model)
+* `status` (enum) – `PENDING`, `RUNNING`, `COMPLETED`, `FAILED`.
+* `job_count` (int)
+* `completed_jobs` (int)
+* `failed_jobs` (int)
+* `output_format` (enum) – Default format for jobs in the batch.
+* `callback_url` (string, nullable)
+* `created_at` (timestamp)
+* `updated_at` (timestamp)
+* `completed_at` (timestamp, nullable)
+
+=== A.4 FileRef (JobInputFile / JobResultFile)
+
+Represents a stored file in Object Storage.
+
+.Fields (shared concepts)
+* `id` (UUID or bigint, primary key)
+* `job_id` (foreign key → Job)
+* `role` (enum) – `INPUT`, `PREPROCESSED`, `STEM_RAW`, `OUTPUT`.
+* `stem_name` (string, nullable) – For stem outputs (e.g. `vocals`, `drums`).
+* `storage_path` (string) – E.g. `uploads/user123/job456/original.mp3`.
+* `content_type` (string) – MIME type, e.g. `audio/mpeg`.
+* `duration_seconds` (numeric, nullable)
+* `size_bytes` (bigint, nullable)
+* `created_at` (timestamp)
+
+=== A.5 User / API Key
+
+If implemented internally (instead of external identity provider):
+
+* `User`:
+** `id` (UUID)
+** `email` (string)
+** `status` (enum)
+** `created_at`, `updated_at`
+
+* `ApiKey`:
+** `id` (UUID)
+** `user_id` (foreign key → User)
+** `key_hash` (string) – Hashed API key.
+** `label` (string)
+** `created_at`, `revoked_at`
+
+== Appendix B. Service-Level Data Models
+[id="appendix_b_service_level_data_models"]
+
+This appendix describes how each service uses and exposes data models.
+
+=== B.1 Job Orchestrator Service
+
+The Job Orchestrator owns the canonical `Job`, `Batch`, and `FileRef` records.
+
+==== B.1.1 API DTOs – Create Job
+
+Request (simplified):
+
+* `model_id` (string, required)
+* `output_format` (`"mp3"` | `"wav"`, required)
+* `files` (array of file descriptors):
+** `upload_type` (`"direct"` | `"url"`)
+** If `"direct"`: file is carried via multipart upload.
+** If `"url"`: `url` (string) – external location of audio file.
+* `callback_url` (string, optional)
+
+Response:
+
+* `job_id` (string)
+* `status` (string, initial value `PENDING`)
+
+==== B.1.2 API DTOs – Create Batch
+
+Request:
+
+* `model_id` (string)
+* `output_format` (`"mp3"` | `"wav"`)
+* `files` (array of file descriptors as above)
+* `callback_url` (optional)
+
+Response:
+
+* `batch_id` (string)
+* `job_ids` (array of strings)
+* `status` (`"PENDING"`)
+
+==== B.1.3 API DTOs – Get Job
+
+Response (simplified):
+
+* `job_id`
+* `status`
+* `model_id`
+* `output_format`
+* `results` (array):
+** `stem` (string)
+** `url` (string) – presigned or CDN URL to download the stem.
+
+==== B.1.4 API DTOs – Get Batch
+
+Response:
+
+* `batch_id`
+* `status`
+* `jobs` (array):
+** `job_id`
+** `status`
+** `results` (as above)
+
+=== B.2 Model Registry Service
+
+The Model Registry exposes read and write APIs over the `Model` entity.
+
+==== B.2.1 API DTOs – Get Models
+
+Response:
+
+* `models` (array of):
+** `id`
+** `name`
+** `description`
+** `stems`
+** `type`
+** `default_output_format`
+** `supported_input_formats`
+** `supported_output_formats`
+** `enabled`
+
+==== B.2.2 API DTOs – Get Model by ID
+
+Response:
+
+* A single `Model` object with all fields relevant to clients and workers.
+
+==== B.2.3 Internal/Admin APIs
+
+* `POST /internal/models` – Register new model.
+* `PATCH /internal/models/{id}` – Update metadata (e.g. container image, limits, enable/disable).
+
+=== B.3 Audio I/O Service
+
+The Audio I/O Service exposes internal APIs only.
+
+==== B.3.1 API DTOs – Preprocess Input
+
+Request:
+
+* `source` – one of:
+** `upload` – data sent as multipart.
+** `url` – Audio file URL to fetch.
+* `target_canonical_format` – E.g. `{ "sample_rate": 44100, "bit_depth": 32 }`.
+
+Response:
+
+* `file_ref_id` – ID of the canonical WAV file stored.
+* `storage_path`
+* `duration_seconds`
+* `content_type` (canonical WAV type)
+
+==== B.3.2 API DTOs – Encode Output
+
+Request:
+
+* `input_file_ref_id` – Canonical WAV stem reference.
+* `target_format` – `"mp3"` or `"wav"`.
+* `encoding_preset` – E.g. `{"bitrate_kbps": 320}` for MP3.
+
+Response:
+
+* `output_file_ref_id`
+* `storage_path`
+* `content_type`
+
+=== B.4 Separation Worker Service
+
+Workers do not expose public APIs; instead they consume messages from the queue.
+
+==== B.4.1 Queue Message Schema
+
+* `job_id` (string, required)
+* `attempt` (int, optional)
+* `priority` (optional)
+* `trace_context` (optional, for distributed tracing)
+
+Workers use `job_id` to look up the canonical job and associated files in the Metadata Database.
+
+=== B.5 Notification Service
+
+The Notification Service sends webhooks based on job and batch state transitions.
+
+==== B.5.1 Webhook Payload – Job Completed
+
+* `event_type` – `job.completed`
+* `job`:
+** `id`
+** `status` = `"COMPLETED"`
+** `model_id`
+** `output_format`
+** `results` (array of stem objects)
+* `signature` – HMAC or other signature for verification.
+
+==== B.5.2 Webhook Payload – Batch Completed
+
+* `event_type` – `batch.completed`
+* `batch`:
+** `id`
+** `status`
+** `job_count`
+** `completed_jobs`
+** `failed_jobs`
+* `jobs` – optional summary list of jobs with status.
+* `signature` – HMAC or other signature for verification.
